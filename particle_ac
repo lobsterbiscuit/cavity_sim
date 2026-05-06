@@ -1,0 +1,220 @@
+clc; clear; close all;
+
+%% ============================================================
+%  Particle Motion in a Cylindrical Cavity
+%  TM_010 Mode Simulation
+%
+%  Tracks a charged particle using relativistic Lorentz force:
+%  dp/dt = q(E + v x B)
+%
+%  State vector:
+%  y = [x y z px py pz]
+%% ============================================================
+
+%% ---------- Physical Constants ----------
+c = 3e8;                       % speed of light, m/s
+q = 1.602e-19;                 % proton charge, C
+m_particle = 1.673e-27;        % proton mass, kg
+
+% For electron, use:
+% q = -1.602e-19;
+% m_particle = 9.109e-31;
+
+%% ---------- Cavity Geometry ----------
+a = 0.05;      % cavity radius, m
+L = 0.10;      % cavity length, m
+
+%% ---------- TM_010 Mode Parameters ----------
+x01 = 2.4048255577;     % first zero of J0
+kc = x01 / a;           % radial wave number
+
+% For TM010, p = 0, so there is no z variation
+omega = c * kc;
+freq = omega / (2*pi);
+
+fprintf('TM_010 resonant frequency = %.4f GHz\n', freq/1e9);
+
+%% ---------- Field Strength ----------
+E0 = 2e5;       % peak axial electric field, V/m
+phase = 0;      % RF phase offset
+
+%% ---------- Initial Particle Conditions ----------
+x0 = 0.000;     % initial x position, m
+y0 = 0.000;     % initial y position, m
+z0 = 0.01;      % initial z position, m
+
+vx0 = 0;        % initial velocity x, m/s
+vy0 = 0;        % initial velocity y, m/s
+vz0 = 1e5;      % initial velocity z, m/s
+
+v0 = [vx0 vy0 vz0];
+gamma0 = 1 / sqrt(1 - norm(v0)^2/c^2);
+p0_vec = gamma0 * m_particle * v0;
+
+Y0 = [x0 y0 z0 p0_vec];
+
+%% ---------- Simulation Time ----------
+t_final = 20e-9;     % seconds
+tspan = [0 t_final];
+
+%% ---------- ODE Solver ----------
+options = odeset( ...
+    'RelTol',1e-7, ...
+    'AbsTol',1e-10, ...
+    'Events',@(t,y) wallEvent(t,y,a,L));
+
+[t,Y] = ode45(@(t,y) particleODE(t,y,q,m_particle,c,E0,omega,phase,kc), ...
+    tspan, Y0, options);
+
+%% ---------- Extract Results ----------
+x = Y(:,1);
+y = Y(:,2);
+z = Y(:,3);
+
+px = Y(:,4);
+py = Y(:,5);
+pz = Y(:,6);
+
+p_mag = sqrt(px.^2 + py.^2 + pz.^2);
+gamma = sqrt(1 + (p_mag./(m_particle*c)).^2);
+
+vx = px ./ (gamma*m_particle);
+vy = py ./ (gamma*m_particle);
+vz = pz ./ (gamma*m_particle);
+
+KE_J = (gamma - 1) * m_particle * c^2;
+KE_eV = KE_J / abs(q);
+
+%% ---------- Plot 3D Particle Trajectory ----------
+figure;
+plot3(x, y, z, 'LineWidth', 2);
+grid on;
+xlabel('x position, m');
+ylabel('y position, m');
+zlabel('z position, m');
+title('Particle Trajectory in TM_{010} Cylindrical Cavity');
+axis equal;
+hold on;
+
+% Draw transparent cavity boundary
+theta = linspace(0,2*pi,100);
+zcyl = linspace(0,L,50);
+[Theta,Zc] = meshgrid(theta,zcyl);
+Xc = a*cos(Theta);
+Yc = a*sin(Theta);
+
+surf(Xc,Yc,Zc, ...
+    'FaceAlpha',0.08, ...
+    'EdgeColor','none');
+
+%% ---------- Plot Axial Position ----------
+figure;
+plot(t*1e9, z, 'LineWidth', 2);
+grid on;
+xlabel('Time, ns');
+ylabel('z position, m');
+title('Axial Position vs Time');
+
+%% ---------- Plot Kinetic Energy ----------
+figure;
+plot(t*1e9, KE_eV, 'LineWidth', 2);
+grid on;
+xlabel('Time, ns');
+ylabel('Kinetic Energy, eV');
+title('Particle Kinetic Energy vs Time');
+
+%% ---------- Plot Velocity Components ----------
+figure;
+plot(t*1e9, vx, 'LineWidth', 1.5); hold on;
+plot(t*1e9, vy, 'LineWidth', 1.5);
+plot(t*1e9, vz, 'LineWidth', 1.5);
+grid on;
+xlabel('Time, ns');
+ylabel('Velocity, m/s');
+legend('v_x','v_y','v_z');
+title('Particle Velocity Components');
+
+%% ---------- Plot Ez Field Shape ----------
+r_plot = linspace(0,a,300);
+Ez_shape = besselj(0,kc*r_plot);
+
+figure;
+plot(r_plot*1000, Ez_shape, 'LineWidth', 2);
+grid on;
+xlabel('Radius r, mm');
+ylabel('Normalized E_z');
+title('TM_{010} Axial Electric Field Shape');
+
+%% ============================================================
+%  ODE Function
+%% ============================================================
+function dydt = particleODE(t,y,q,m0,c,E0,omega,phase,kc)
+
+    r_vec = y(1:3);
+    p_vec = y(4:6);
+
+    p_mag = norm(p_vec);
+    gamma = sqrt(1 + (p_mag/(m0*c))^2);
+
+    v_vec = p_vec / (gamma*m0);
+
+    [E_cart, B_cart] = TM010Fields(r_vec,t,E0,omega,phase,kc,c);
+
+    dpdt = q * (E_cart + cross(v_vec, B_cart));
+    drdt = v_vec;
+
+    dydt = [drdt; dpdt];
+end
+
+%% ============================================================
+%  TM_010 Field Function
+%% ============================================================
+function [E_cart, B_cart] = TM010Fields(r_vec,t,E0,omega,phase,kc,c)
+
+    x = r_vec(1);
+    y = r_vec(2);
+
+    r = sqrt(x^2 + y^2);
+    phi = atan2(y,x);
+
+    wt = omega*t + phase;
+
+    %% ---------- TM010 Electric Field ----------
+    % Main accelerating field
+    Ez = E0 * besselj(0,kc*r) * cos(wt);
+
+    Er = 0;
+    Ephi = 0;
+
+    %% ---------- TM010 Magnetic Field ----------
+    % Associated azimuthal magnetic field
+    Bphi = -E0/c * besselj(1,kc*r) * sin(wt);
+
+    Br = 0;
+    Bz = 0;
+
+    %% ---------- Cylindrical to Cartesian ----------
+    ex_r = [cos(phi); sin(phi); 0];
+    ex_phi = [-sin(phi); cos(phi); 0];
+    ex_z = [0; 0; 1];
+
+    E_cart = Er*ex_r + Ephi*ex_phi + Ez*ex_z;
+    B_cart = Br*ex_r + Bphi*ex_phi + Bz*ex_z;
+end
+
+%% ============================================================
+%  Stop Simulation if Particle Hits Wall or Leaves Cavity
+%% ============================================================
+function [value,isterminal,direction] = wallEvent(~,y,a,L)
+
+    x = y(1);
+    y_pos = y(2);
+    z = y(3);
+
+    r = sqrt(x^2 + y_pos^2);
+
+    value = min([a - r, z, L - z]);
+
+    isterminal = 1;
+    direction = -1;
+end
